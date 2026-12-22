@@ -25,20 +25,25 @@ type Config struct {
 	Delay time.Duration
 	// RetryDelay after a failed pass; default 1m.
 	RetryDelay time.Duration
-	Parallel   int // concurrent symbol loads; default 8
-	// ChunkSize is how many symbols are loaded and committed together; default 100 (about a
-	// minute of background credits), so alerts are saved as the pass goes.
+	Parallel   int // concurrent endpoint (fundamentals) calls; default 8
+	// ChunkSize is how many symbols are loaded and committed together, so alerts are saved as the
+	// pass goes; default marketdata.MaxBatch, whose candles cost one credit.
 	ChunkSize int
 	Log       *slog.Logger
 }
 
-// Worker is the daily scheduler. Run it in one goroutine.
+// Worker is the daily scheduler. Run it in one goroutine, which alone evaluates and owns the edge
+// states; AddRule and RemoveRule are safe from any goroutine.
 type Worker struct {
 	cfg Config
+	new newRules
 	// through is the date of the newest bar evaluated per binding. The next pass walks every
 	// bar after it, so a bar that was late at pass time (or a missed pass) is still evaluated.
 	// In memory: after a restart a binding resumes from its newest bar.
 	through map[Key]string
+	// states mirrors the persisted edge states: loaded by each pass, updated by each commit. Nil
+	// until the first pass has loaded them.
+	states map[Key]State
 }
 
 // New fills defaults and returns a worker.
@@ -56,7 +61,7 @@ func New(cfg Config) *Worker {
 		cfg.RetryDelay = time.Minute
 	}
 	if cfg.ChunkSize <= 0 {
-		cfg.ChunkSize = 100
+		cfg.ChunkSize = marketdata.MaxBatch
 	}
 	if cfg.Parallel == 0 {
 		cfg.Parallel = 8
@@ -64,7 +69,7 @@ func New(cfg Config) *Worker {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Worker{cfg: cfg, through: map[Key]string{}}
+	return &Worker{cfg: cfg, through: map[Key]string{}, new: newRules{removed: map[string]bool{}, wake: make(chan struct{}, 1)}}
 }
 
 // NextRun is the first scheduled run of market m strictly after now: the close of a
@@ -81,7 +86,7 @@ func NextRun(m backtest.Market, delay time.Duration, now time.Time) time.Time {
 
 // Run evaluates every market once at start (catch-up after a restart; passes are
 // idempotent), then each market at its NextRun, until ctx is done. A failed pass is
-// retried after RetryDelay.
+// retried after RetryDelay. New rules are evaluated as they arrive.
 func (w *Worker) Run(ctx context.Context) error {
 	c := w.cfg.Clock
 	due := make([]time.Time, len(w.cfg.Markets))
@@ -107,9 +112,15 @@ func (w *Worker) Run(ctx context.Context) error {
 				next = due[i]
 			}
 		}
+		for w.states != nil && w.evalNew(ctx) {
+		}
+		if at := w.new.nextRetry(); !at.IsZero() && at.Before(next) {
+			next = at
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-w.new.wake:
 		case <-c.After(next.Sub(c.Now())):
 		}
 	}
@@ -126,13 +137,15 @@ type Summary struct {
 // ChunkSize, the symbols with the most bindings first; each chunk's firings and state changes
 // are committed at once (one transaction) before the next chunk loads, so the first alerts
 // land within about a minute of the close instead of after the whole pass. Each binding
-// (rule, symbol) belongs to exactly one chunk. Unknown leaves a binding untouched.
+// (rule, symbol) belongs to exactly one chunk. Unknown leaves a binding untouched. Rules created
+// during the pass are evaluated between chunks, so a long pass does not hold them up.
 func (w *Worker) RunOnce(ctx context.Context, m backtest.Market) (Summary, error) {
 	sum := Summary{Market: m.Name}
 	rules, states, err := w.cfg.Rules.DailyRules(ctx)
 	if err != nil {
 		return sum, fmt.Errorf("list daily rules: %w", err)
 	}
+	w.states = states
 	w.forgetDeleted(rules)
 	needs := map[string]backtest.Need{}
 	bySym := map[string][]*Rule{}
@@ -175,9 +188,10 @@ func (w *Worker) RunOnce(ctx context.Context, m backtest.Market) (Summary, error
 		if ctx.Err() != nil {
 			return sum, ctx.Err()
 		}
-		if err := w.evalChunk(ctx, chunk, data, bySym, states, &sum); err != nil {
+		if err := w.evalChunk(ctx, chunk, data, bySym, &sum); err != nil {
 			return sum, err
 		}
+		w.evalNew(ctx)
 	}
 	w.cfg.Log.Info("daily pass done", "market", sum.Market, "symbols", sum.Symbols, "bindings", sum.Bindings,
 		"fired", sum.Fired, "reset", sum.Reset, "stale", sum.Stale)
@@ -187,10 +201,11 @@ func (w *Worker) RunOnce(ctx context.Context, m backtest.Market) (Summary, error
 // evalChunk evaluates every binding of the chunk's symbols, walking each binding over the bars
 // after the newest one it has seen, and commits the chunk.
 func (w *Worker) evalChunk(ctx context.Context, chunk []string, data map[string]*backtest.SymbolData,
-	bySym map[string][]*Rule, states map[Key]State, sum *Summary) error {
+	bySym map[string][]*Rule, sum *Summary) error {
 	var ts []Transition
 	var as []Alert
 	through := map[Key]string{}
+	states := map[Key]State{}
 	for _, sym := range chunk {
 		sd := data[sym]
 		if sd.Err != nil {
@@ -214,7 +229,7 @@ func (w *Worker) evalChunk(ctx context.Context, chunk []string, data map[string]
 					from = i
 				}
 			}
-			st := states[key]
+			st := w.states[key]
 			for i := from; i < n; i++ {
 				cur := &sd.Bars[i].Snap
 				var prev *condition.Snapshot
@@ -240,15 +255,31 @@ func (w *Worker) evalChunk(ctx context.Context, chunk []string, data map[string]
 				st.WasTrue = next
 			}
 			through[key] = sd.Bars[n-1].Date
+			states[key] = st
 		}
 	}
-	if len(ts) > 0 {
-		if err := w.cfg.Sink.Commit(ctx, ts, as); err != nil {
-			return fmt.Errorf("commit daily pass: %w", err)
-		}
+	if err := w.commit(ctx, ts, as); err != nil {
+		return err
 	}
 	for k, d := range through { // only after the commit: a failed chunk is re-walked on retry
 		w.through[k] = d
+		w.states[k] = states[k]
+	}
+	return nil
+}
+
+// commit saves a chunk without the rules deleted while it was evaluated. RemoveRule waits for it,
+// so nothing is written for a rule once its removal has returned.
+func (w *Worker) commit(ctx context.Context, ts []Transition, as []Alert) error {
+	w.new.mu.Lock()
+	defer w.new.mu.Unlock()
+	ts = slices.DeleteFunc(ts, func(t Transition) bool { return w.new.removed[t.RuleID] })
+	as = slices.DeleteFunc(as, func(a Alert) bool { return w.new.removed[a.RuleID] })
+	if len(ts) == 0 {
+		return nil
+	}
+	if err := w.cfg.Sink.Commit(ctx, ts, as); err != nil {
+		return fmt.Errorf("commit daily pass: %w", err)
 	}
 	return nil
 }
@@ -262,6 +293,13 @@ func (w *Worker) forgetDeleted(rules []Rule) {
 	for k := range w.through {
 		if !live[k.RuleID] {
 			delete(w.through, k)
+		}
+	}
+	w.new.mu.Lock()
+	defer w.new.mu.Unlock()
+	for id := range w.new.removed {
+		if !live[id] {
+			delete(w.new.removed, id)
 		}
 	}
 }

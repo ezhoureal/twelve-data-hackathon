@@ -98,8 +98,14 @@ func TestParseErrors(t *testing.T) {
 		{"single output", `{"left": {"indicator": {"name": "rsi", "interval": "5min", "output": "x"}}, "op": "gt", "right": {"value": 1}}`, "condition.left.indicator.output", "single output"},
 		{"fast slow", `{"left": {"indicator": {"name": "macd", "interval": "5min", "fast_period": 26, "slow_period": 12}}, "op": "gt", "right": {"value": 1}}`, "condition.left.indicator", "fast_period (26) must be less than slow_period (12)"},
 		{"remote intraday", `{"left": {"indicator": {"name": "stoch", "interval": "5min"}}, "op": "gt", "right": {"value": 1}}`, "condition.left.indicator.name", `"stoch" is not available on 5min`},
-		{"remote bad name", `{"left": {"indicator": {"name": "Stoch!", "interval": "1day"}}, "op": "gt", "right": {"value": 1}}`, "condition.left.indicator.name", "not a valid indicator name"},
-		{"remote string param", `{"left": {"indicator": {"name": "adx", "interval": "1day", "series_type": "open"}}, "op": "gt", "right": {"value": 1}}`, "condition.left.indicator.series_type", "only numeric parameters"},
+		{"remote bad name", `{"left": {"indicator": {"name": "Stoch!", "interval": "1day"}}, "op": "gt", "right": {"value": 1}}`, "condition.left.indicator.name", `unknown indicator "stoch!"; supported on 1day: acos`},
+		{"remote string param", `{"left": {"indicator": {"name": "adx", "interval": "1day", "series_type": "open"}}, "op": "gt", "right": {"value": 1}}`, "condition.left.indicator.series_type", "unknown parameter for adx; allowed: time_period"},
+		{"remote bad output", `{"left": {"indicator": {"name": "stoch", "interval": "1day", "output": "x"}}, "op": "gt", "right": {"value": 1}}`, "condition.left.indicator.output", "stoch has outputs slow_k, slow_d"},
+		{"remote single output", `{"left": {"indicator": {"name": "adx", "interval": "1day", "output": "x"}}, "op": "gt", "right": {"value": 1}}`, "condition.left.indicator.output", "single output, adx"},
+		{"remote bad enum", `{"left": {"indicator": {"name": "bbands", "interval": "1day", "ma_type": "FOO"}}, "op": "gt", "right": {"value": 1}}`, "condition.left.indicator.ma_type", "one of SMA, EMA"},
+		{"remote number as text", `{"left": {"indicator": {"name": "adx", "interval": "1day", "time_period": "14"}}, "op": "gt", "right": {"value": 1}}`, "condition.left.indicator.time_period", "an integer between 1 and 5000"},
+		{"daily fast slow", `{"left": {"indicator": {"name": "macd", "interval": "1day", "fast_period": 300}}, "op": "gt", "right": {"value": 1}}`, "condition.left.indicator", "must be less than slow_period (26)"},
+		{"daily period 0", `{"left": {"indicator": {"name": "rsi", "interval": "1day", "time_period": 0}}, "op": "gt", "right": {"value": 1}}`, "condition.left.indicator.time_period", "between 1 and 5000"},
 		{"field syntax", `{"left": {"field": "statistics"}, "op": "gt", "right": {"value": 1}}`, "condition.left.field", `expected "endpoint.path"`},
 		{"field empty seg", `{"left": {"field": "statistics..pe"}, "op": "gt", "right": {"value": 1}}`, "condition.left.field", `expected "endpoint.path"`},
 		{"field endpoint", `{"left": {"field": "statistcs.pe"}, "op": "gt", "right": {"value": 1}}`, "condition.left.field", `unknown endpoint "statistcs"`},
@@ -162,6 +168,12 @@ func TestDeps(t *testing.T) {
 		{"field is daily", `{"left": {"field": "earnings.earnings.0.eps_actual"}, "op": "gt", "right": {"field": "earnings.earnings.0.eps_estimate"}}`, ModeDaily, true, false, nil,
 			[]string{"earnings.earnings.0.eps_actual", "earnings.earnings.0.eps_estimate"}, []string{"earnings"}, 0},
 		{"remote daily indicator", `{"left": {"indicator": {"name": "adx", "interval": "1day", "time_period": 20}}, "op": "gt", "right": {"value": 25}}`, ModeDaily, true, false, []string{"adx(time_period=20)@1day"}, nil, nil, 1},
+		{"remote output defaults to the first line", `{"left": {"indicator": {"name": "stoch", "interval": "1day"}}, "op": "gt", "right": {"indicator": {"name": "STOCH", "interval": "1day", "output": "slow_d"}}}`, ModeDaily, true, false, []string{"stoch()@1day.slow_d", "stoch()@1day.slow_k"}, nil, nil, 2},
+		{"local indicator with settings only the API has", `{"all": [
+			{"left": {"price": {}}, "op": "gt", "right": {"indicator": {"name": "sma", "interval": "1day", "time_period": 500}}},
+			{"left": {"price": {}}, "op": "gt", "right": {"indicator": {"name": "sma", "interval": "1day", "series_type": "CLOSE"}}},
+			{"left": {"price": {}}, "op": "gt", "right": {"indicator": {"name": "bbands", "interval": "1day", "ma_type": "ema", "sd": 3}}}]}`,
+			ModeDaily, true, true, []string{"bbands(ma_type=EMA,sd=3)@1day.upper_band", "sma(time_period=500)@1day", "sma(time_period=9)@1day"}, nil, nil, 2},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -2,7 +2,6 @@ package alert
 
 import (
 	"encoding/json"
-	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -57,10 +56,6 @@ func (ctl *Controller) list(c *gin.Context) {
 	}
 	alerts, err := ctl.svc.List(c.Request.Context(), q)
 	if err != nil {
-		if inv, ok := errors.AsType[*InvalidError](err); ok {
-			httpx.Error(c, http.StatusBadRequest, inv.Msg)
-			return
-		}
 		ctl.log.Error("alert: list failed", "user_id", q.UserID, "err", err)
 		httpx.Error(c, http.StatusInternalServerError, "internal error")
 		return

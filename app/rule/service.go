@@ -133,8 +133,9 @@ func checkUserID(userID string) error {
 	return nil
 }
 
-// normalizeSymbols trims, checks and de-duplicates symbols, preserving order. Symbols are not
-// case-folded (alerts echo the rule's spelling); non-EVAL symbols must be uppercase.
+// normalizeSymbols trims, checks and de-duplicates symbols, preserving order. Twelve Data ignores
+// case, so an all-lowercase symbol is uppercased; a mixed-case one is kept, because some real
+// symbols are (SUPERf/USD). EVAL: names are case-sensitive.
 func normalizeSymbols(in []string) ([]string, error) {
 	if len(in) == 0 {
 		return nil, invalid(`symbols: must contain at least one symbol, e.g. ["EUR/USD"]`)
@@ -155,11 +156,20 @@ func normalizeSymbols(in []string) ([]string, error) {
 			return nil, invalid("symbols[%d]: %q contains whitespace", i, s)
 		case s == evalPrefix:
 			return nil, invalid(`symbols[%d]: "EVAL:" needs a name, e.g. "EVAL:A"`, i)
-		case !strings.HasPrefix(s, evalPrefix) && strings.ToUpper(s) != s:
-			return nil, invalid("symbols[%d]: %q must be uppercase, e.g. %q", i, s, strings.ToUpper(s))
+		case !strings.HasPrefix(s, evalPrefix) && strings.HasPrefix(strings.ToUpper(s), evalPrefix):
+			return nil, invalid(`symbols[%d]: %q: write the prefix in uppercase, "EVAL:"`, i, s)
+		case strings.Contains(s, ","):
+			return nil, invalid(`symbols[%d]: %q contains a comma; give each symbol its own array element`, i, s)
 		}
-		if !seen[s] {
-			seen[s] = true
+		key := s
+		if !strings.HasPrefix(s, evalPrefix) {
+			key = strings.ToUpper(s)
+			if strings.ToLower(s) == s {
+				s = key
+			}
+		}
+		if !seen[key] {
+			seen[key] = true
 			out = append(out, s)
 		}
 	}

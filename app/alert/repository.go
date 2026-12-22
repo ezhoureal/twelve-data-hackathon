@@ -27,7 +27,7 @@ type Query struct {
 	UserID string
 	Since  time.Time
 	RuleID string // optional filter
-	Limit  int
+	Limit  int    // 0 = no limit
 }
 
 // Repository reads alerts from the read pool.
@@ -49,8 +49,11 @@ func (r *Repository) Find(ctx context.Context, q Query) ([]Alert, error) {
 		query += ` AND rule_id = ?`
 		args = append(args, q.RuleID)
 	}
-	query += ` ORDER BY detected_at, alert_seq LIMIT ?`
-	args = append(args, q.Limit)
+	query += ` ORDER BY detected_at, alert_seq`
+	if q.Limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, q.Limit)
+	}
 
 	rows, err := r.read.QueryContext(ctx, query, args...)
 	if err != nil {

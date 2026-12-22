@@ -107,7 +107,7 @@ func Run(ctx context.Context, cfg Config) error {
 		Log:     log,
 	})
 
-	ruleSvc := rule.NewService(ruleRepo, ruleRouter{eng: eng, news: nw}, validator{})
+	ruleSvc := rule.NewService(ruleRepo, ruleRouter{eng: eng, news: nw, daily: dw}, validator{})
 	alertSvc := alert.NewService(alert.NewRepository(st))
 	btSvc := backtest.NewService(backtestRules{repo: ruleRepo}, md, nil, log)
 

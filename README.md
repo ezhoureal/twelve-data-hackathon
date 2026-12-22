@@ -68,7 +68,16 @@ Rules follow the task's schema. Where the task left a choice, the engine does th
   returns `400` with a reason, because the two have no common clock. Daily rules on `EVAL:` symbols also
   return `400`.
 - **Indicators.** Stream rules accept the six local indicators on `1min`, `5min` and `1h`.
-  Daily rules also accept any other Twelve Data indicator, which is fetched from its API endpoint.
+  Daily rules accept every Twelve Data indicator ([catalogue](app/indicator/catalog.json)) with its own
+  parameters. The six are computed locally; other indicators, and settings the local ones don't cover
+  (`sma` over 500 days, `bbands` with `ma_type: "EMA"`), are fetched from the API endpoint. Unknown names,
+  parameters and outputs return `400`, because the API silently ignores them. Without `output` a rule uses
+  the first line of the response.
+- **Symbols.** An all-lowercase symbol is uppercased (`eur/usd`); mixed case is kept, because some real
+  symbols use it (`SUPERf/USD`). `EVAL:` names are case-sensitive.
+- **New daily rules.** A new daily rule is evaluated right away on the newest closed candle, so it fires at
+  once if it is already true, then again only after a daily pass has seen it false.
+- **Alerts.** `/alerts` returns every matching alert unless you pass `limit`.
 - **News.** A news rule is `{"name": "...", "symbols": ["AAPL"], "condition": {"news": {}}}`. It fires one
   alert per new item from `/press_releases` (Twelve Data's `/news` returns 404 on this plan) and can't be
   combined with comparisons.
@@ -122,7 +131,8 @@ to disk after 10 idle minutes, or earlier when room is needed, and restored exac
 - **News.** Each (rule, symbol, item) is recorded in the same transaction as its alert, so an item already
   alerted is skipped after a restart.
 - **Daily rules.** The daily pass stores `was_true` the same way and remembers the last bar it evaluated for
-  each binding, so a retried or repeated pass doesn't fire again.
+  each binding, so a retried or repeated pass doesn't fire again. New rules are evaluated by the same
+  goroutine, between the chunks of a running pass, so the two can't both fire a rule.
 
 ## How credits are spent
 
@@ -136,30 +146,33 @@ no credits.
   | Lane | Used by | Ceiling |
   | --- | --- | --- |
   | Interactive | backtests, charts | 600 |
-  | Warm-up | stream warm-up and restart backfill | 560 |
+  | Warm-up | stream warm-up, restart backfill, new daily rules | 560 |
   | Background | daily pass, fundamentals, news | 480 |
 
+- **Batching.** Candle and indicator requests that differ only in their symbol and are made at about the same
+  time share one API call of up to 120 symbols, which costs one credit. A 101-symbol backtest costs 1 credit
+  instead of 101. Each symbol gets its own data or its own error. Fundamentals endpoints take one symbol per
+  call.
 - **No duplicate requests.** Identical concurrent requests share one call, and results are cached:
-  - daily candles: one `/time_series` call per symbol per trading day, shared by every rule on it;
+  - daily candles: fetched once per symbol per trading day, shared by every rule on it;
   - local indicators: computed from those candles, so they cost nothing extra;
-  - other daily indicators: one call per (symbol, indicator spec) per trading day;
+  - other daily indicators: fetched once per (symbol, indicator spec) per trading day;
   - fundamentals: cached 18–24 hours (staggered per symbol so refreshes spread out), persisted so a restart
     costs nothing;
   - charts: candles cached for 30 seconds.
-- **Stream warm-up.** One `/time_series` call (500 bars) per (symbol, interval) when a symbol gets its first
-  indicator rule.
+- **Stream warm-up.** 500 bars per (symbol, interval) when a symbol gets its first indicator rule, batched
+  per interval.
 - **Daily pass.** It runs per market a few minutes after the daily candle closes (crypto and forex after
-  00:00 UTC, US stocks after the close). It loads 8 symbols at a time and saves alerts every 100 symbols,
-  busiest symbols first. The first alerts land within about a minute, and the pass never builds a queue
-  longer than its parallelism.
+  00:00 UTC, US stocks after the close). It loads and saves 120 symbols at a time, busiest symbols first,
+  with at most 8 fundamentals calls in flight.
 - **News.** Polled round-robin within 120 credits a minute, at most once a minute per symbol.
 
 The budget is about 880,000 credits a day, so the constraint is bursts, not totals; the lanes handle those.
 
 ## Known limitations
 
-- A new daily rule is first evaluated at its market's next daily pass, not when it is created. A rule that is
-  already true shows up in `/alerts` after that pass. `backtest` works straight away.
+- A symbol the WebSocket refuses gets no ticks. The engine logs it and retries after 30 seconds, then at
+  doubling intervals up to 10 minutes, but the rules API doesn't report it.
 - Fundamentals refresh in the same burst as the daily pass, which makes that pass slower for thousands of
   stocks (about 17 minutes for 2,000 stocks with two fundamentals endpoints each).
 - Days when the engine was down aren't caught up by daily rules after a restart; each rule resumes from the

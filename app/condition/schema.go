@@ -31,6 +31,10 @@ func JSONSchema() json.RawMessage {
 		}
 		local[name] = e
 	}
+	daily := map[string]any{}
+	for _, name := range indicator.APINames() {
+		daily[name], _ = indicator.LookupAPI(name)
+	}
 	operand := map[string]any{
 		"type": "object", "minProperties": 1, "maxProperties": 1,
 		"properties": map[string]any{
@@ -44,9 +48,10 @@ func JSONSchema() json.RawMessage {
 					"interval": map[string]any{"enum": intervalNames()},
 					"output":   map[string]any{"type": "string", "description": "for multi-output indicators, e.g. macd_signal, lower_band"},
 				},
-				"additionalProperties": map[string]any{"type": "number", "description": "indicator parameters, Twelve Data names"},
-				"description":          "Local on every interval: listed in x-local-indicators. On 1day any Twelve Data indicator name is accepted and fetched from the API with its numeric parameters.",
+				"additionalProperties": map[string]any{"type": []string{"number", "string", "boolean"}, "description": "indicator parameters, Twelve Data names"},
+				"description":          "Every interval takes the indicators in x-local-indicators. 1day also takes every Twelve Data indicator in x-daily-indicators, with its parameters; without output the first of its outputs is used.",
 				"x-local-indicators":   local,
+				"x-daily-indicators":   daily,
 			},
 			"field": map[string]any{"type": "string", "pattern": `^[a-z_/]+\.[^.]+(\.[^.]+)*$`,
 				"description": "endpoint.path into the endpoint's response; a number selects an array element (0 = latest). A missing path makes the comparison false.",

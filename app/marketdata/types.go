@@ -91,7 +91,7 @@ type Client interface {
 	// "earnings" or the news endpoint, cached per the endpoint's freshness policy.
 	Endpoint(ctx context.Context, p Priority, endpoint, symbol string) (json.RawMessage, error)
 	// Indicator calls the Twelve Data indicator endpoint `name` (ruling L11), oldest first.
-	Indicator(ctx context.Context, p Priority, symbol, name string, iv Interval, params map[string]float64, outputsize int) ([]IndicatorPoint, error)
+	Indicator(ctx context.Context, p Priority, symbol, name string, iv Interval, params map[string]string, outputsize int) ([]IndicatorPoint, error)
 }
 
 // Stream is the WebSocket price stream. Acquire and Release never block (they are

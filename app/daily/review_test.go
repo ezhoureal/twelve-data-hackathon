@@ -69,7 +69,8 @@ func TestReviewPassCommitsChunksBusiestFirst(t *testing.T) {
 	st.mu.Lock()
 	first := append([]Alert(nil), st.alerts...)
 	st.mu.Unlock()
-	if len(first) != 2 || first[0].Symbol != "A2/USDT" || first[1].Symbol != "A2/USDT" {
+	// The next chunk may already be committed too; what matters is what came first.
+	if len(first) < 2 || first[0].Symbol != "A2/USDT" || first[1].Symbol != "A2/USDT" {
 		t.Fatalf("first commit = %+v, want the two A2/USDT alerts", first)
 	}
 	<-st.done // A1/USDT, while A3/USDT is still loading

@@ -25,7 +25,7 @@ func TestLocalIndicatorsMatchPublishedValues(t *testing.T) {
 	rsi := indicator.Spec{Name: "rsi", Interval: marketdata.Day1, Params: map[string]float64{"time_period": 14}}
 	sma := indicator.Spec{Name: "sma", Interval: marketdata.Day1, Params: map[string]float64{"time_period": 20}}
 	for sym, rows := range pc.Candles {
-		sd := Load(context.Background(), fc, marketdata.Interactive, sym, Need{Indicators: []indicator.Spec{rsi, sma}}, publicNow)
+		sd := Load(context.Background(), fc, marketdata.Interactive, sym, Need{Indicators: []indicator.Spec{rsi, sma}}, publicNow, nil)
 		if sd.Err != nil {
 			t.Fatal(sd.Err)
 		}
@@ -111,6 +111,7 @@ func TestRemoteIndicator(t *testing.T) {
 	fc.Series["BTC/USD|1day"] = dailyCandles("BTC/USD", 1, 2, 3, 4)
 	fc.Indicators["BTC/USD|adx|1day"] = points("adx", map[string]float64{"adx": 10}, map[string]float64{"adx": 30}, map[string]float64{"adx": 20}, map[string]float64{"adx": 40})
 	fc.Indicators["BTC/USD|stoch|1day"] = points("stoch", map[string]float64{"slow_k": 10, "slow_d": 5}, map[string]float64{"slow_k": 90, "slow_d": 50})
+	fc.Indicators["BTC/USD|vwap|1day"] = points("vwap", map[string]float64{"vwap": 10}, map[string]float64{"vwap": 90}) // no bands without sd
 	svc := NewService(nil, fc, func() time.Time { return testNow }, nil)
 	ctx := context.Background()
 
@@ -125,23 +126,23 @@ func TestRemoteIndicator(t *testing.T) {
 		t.Fatalf("values %v", got[0].Values)
 	}
 
-	// Several outputs and no "output": 400 that names the outputs.
-	_, err = svc.RunRule(ctx, parseRule(t, `{"left": {"indicator": {"name": "stoch", "interval": "1day"}}, "op": "gt", "right": {"value": 80}}`, "BTC/USD"), 30)
+	// Several outputs and no "output": the first line.
+	got, err = svc.RunRule(ctx, parseRule(t, `{"left": {"indicator": {"name": "stoch", "interval": "1day"}}, "op": "gt", "right": {"value": 80}}`, "BTC/USD"), 30)
 	var ve *condition.ValidationError
-	if !errors.As(err, &ve) || !strings.Contains(ve.Reason, "slow_d, slow_k") {
-		t.Fatalf("ambiguous output: %v", err)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("stoch default output: %v %v", got, err)
 	}
 	got, err = svc.RunRule(ctx, parseRule(t, `{"left": {"indicator": {"name": "stoch", "interval": "1day", "output": "slow_k"}}, "op": "gt", "right": {"value": 80}}`, "BTC/USD"), 30)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("stoch slow_k: %v %v", got, err)
 	}
-	_, err = svc.RunRule(ctx, parseRule(t, `{"left": {"indicator": {"name": "stoch", "interval": "1day", "output": "k"}}, "op": "gt", "right": {"value": 80}}`, "BTC/USD"), 30)
-	if !errors.As(err, &ve) || !strings.Contains(ve.Reason, `no output "k"`) {
+	_, err = svc.RunRule(ctx, parseRule(t, `{"left": {"indicator": {"name": "vwap", "interval": "1day", "output": "vwap_upper"}}, "op": "gt", "right": {"value": 80}}`, "BTC/USD"), 30)
+	if !errors.As(err, &ve) || !strings.Contains(ve.Reason, `no output "vwap_upper"`) {
 		t.Fatalf("bad output: %v", err)
 	}
 	// The API rejecting the indicator (ErrNoData from the fake) is the rule's fault: 400.
-	_, err = svc.RunRule(ctx, parseRule(t, `{"left": {"indicator": {"name": "nosuch", "interval": "1day"}}, "op": "gt", "right": {"value": 1}}`, "BTC/USD"), 30)
-	if !errors.As(err, &ve) || !strings.Contains(ve.Reason, "Twelve Data rejected indicator nosuch") {
+	_, err = svc.RunRule(ctx, parseRule(t, `{"left": {"indicator": {"name": "willr", "interval": "1day"}}, "op": "gt", "right": {"value": 1}}`, "BTC/USD"), 30)
+	if !errors.As(err, &ve) || !strings.Contains(ve.Reason, "Twelve Data rejected indicator willr") {
 		t.Fatalf("rejected: %v", err)
 	}
 }

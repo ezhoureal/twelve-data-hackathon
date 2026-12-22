@@ -211,11 +211,9 @@
             "in": "query",
             "schema": {
               "type": "integer",
-              "minimum": 1,
-              "maximum": 10000,
-              "default": 1000
+              "minimum": 1
             },
-            "description": "Max alerts returned. To page, pass the last detected_at as since and skip alert_ids already seen."
+            "description": "Max alerts returned; omit for all of them. To page, pass the last detected_at as since and skip alert_ids already seen."
           }
         ],
         "responses": {

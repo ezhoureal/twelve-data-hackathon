@@ -165,7 +165,8 @@ func TestCreateValidation(t *testing.T) {
 		{"malformed", `{"name": `, "invalid JSON"},
 		{"unknown field", `{"symbols":["A"],"conditon":{}}`, `unknown field "conditon"`},
 		{"symbols not array", `{"symbols":"A","condition":{}}`, "symbols: must be an array of strings"},
-		{"lowercase", `{"symbols":["btc/usd"],"condition":{"x":1}}`, `symbols[0]: "btc/usd" must be uppercase, e.g. "BTC/USD"`},
+		{"lowercase EVAL", `{"symbols":["eval:a"],"condition":{"x":1}}`, `symbols[0]: "eval:a": write the prefix in uppercase`},
+		{"comma", `{"symbols":["AAPL,MSFT"],"condition":{"x":1}}`, `symbols[0]: "AAPL,MSFT" contains a comma`},
 		{"blank symbol", `{"symbols":["A"," "],"condition":{"x":1}}`, "symbols[1]: empty"},
 		{"bare EVAL", `{"symbols":["EVAL:"],"condition":{"x":1}}`, `symbols[0]: "EVAL:" needs a name`},
 		{"missing condition", `{"symbols":["A"]}`, "condition: missing"},
@@ -188,14 +189,14 @@ func TestCreateValidation(t *testing.T) {
 
 func TestCreateNormalizes(t *testing.T) {
 	e := newEnv(t)
-	code, body := e.do("POST", "/users/u1/rules", `{"symbols":[" EVAL:a ","EVAL:a","AAPL"],"condition":{ "x" : 1 }}`)
+	code, body := e.do("POST", "/users/u1/rules", `{"symbols":[" EVAL:a ","EVAL:a","EVAL:A","AAPL","btc/usd","BTC/USD","SUPERf/USD","superf/usd"],"condition":{ "x" : 1 }}`)
 	if code != 201 {
 		t.Fatalf("= %d %v", code, body)
 	}
 	if body["name"] != "EVAL:a rule" {
 		t.Errorf("default name = %v", body["name"])
 	}
-	if syms, _ := json.Marshal(body["symbols"]); string(syms) != `["EVAL:a","AAPL"]` {
+	if syms, _ := json.Marshal(body["symbols"]); string(syms) != `["EVAL:a","EVAL:A","AAPL","BTC/USD","SUPERf/USD"]` {
 		t.Errorf("symbols = %s", syms)
 	}
 }

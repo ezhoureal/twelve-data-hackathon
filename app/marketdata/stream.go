@@ -29,6 +29,8 @@ type StreamConfig struct {
 	PingWait   time.Duration // pong deadline, default 5s
 	Coalesce   time.Duration // wait after a change before (un)subscribing, default 50ms
 	BatchSize  int           // symbols per subscribe message, default 500
+	RetryMin   time.Duration // first retry of a refused symbol, doubling up to RetryMax; default 30s
+	RetryMax   time.Duration // default 10m
 	Clock      Clock
 	Logger     *slog.Logger
 }
@@ -36,7 +38,8 @@ type StreamConfig struct {
 // StreamStats is a snapshot for logs and health checks.
 type StreamStats struct {
 	Symbols     int       // symbols with refs > 0
-	Subscribed  int       // symbols sent on the current connection
+	Subscribed  int       // symbols sent on the current connection and not refused
+	Refused     int       // symbols the server refused, waiting for a retry
 	Connected   bool      // a connection is open
 	Reconnects  uint64    // sessions started after the first
 	Conflated   uint64    // ticks dropped by conflation (engine too slow)
@@ -51,7 +54,11 @@ type WSStream struct {
 	mu   sync.Mutex
 	refs map[string]int  // desired set
 	sent map[string]bool // subscribed on the current connection
-	kick chan struct{}
+	// feed maps the feed's name of a symbol (feedKey) to the wanted spellings of it: the feed
+	// answers AAPL with exchange NASDAQ for AAPL:NASDAQ, and EUR/USD for Eur/Usd.
+	feed    map[string][]string
+	refused map[string]*refusal // on the current connection
+	kick    chan struct{}
 
 	q   *tickQueue
 	out chan Tick
@@ -60,6 +67,12 @@ type WSStream struct {
 	reconnects atomic.Uint64
 	lastMsg    atomic.Int64
 	sessions   atomic.Uint64
+}
+
+// refusal is the retry state of a symbol the server refused to subscribe.
+type refusal struct {
+	tries int
+	next  time.Time
 }
 
 var _ Stream = (*WSStream)(nil)
@@ -90,6 +103,12 @@ func NewStream(cfg StreamConfig) *WSStream {
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = 500
 	}
+	if cfg.RetryMin <= 0 {
+		cfg.RetryMin = 30 * time.Second
+	}
+	if cfg.RetryMax <= 0 {
+		cfg.RetryMax = 10 * time.Minute
+	}
 	if cfg.Clock == nil {
 		cfg.Clock = realClock{}
 	}
@@ -97,13 +116,15 @@ func NewStream(cfg StreamConfig) *WSStream {
 		cfg.Logger = slog.Default()
 	}
 	return &WSStream{
-		cfg:  cfg,
-		log:  cfg.Logger,
-		refs: map[string]int{},
-		sent: map[string]bool{},
-		kick: make(chan struct{}, 1),
-		q:    newTickQueue(cfg.QueueSize),
-		out:  make(chan Tick, cfg.Buffer),
+		cfg:     cfg,
+		log:     cfg.Logger,
+		refs:    map[string]int{},
+		sent:    map[string]bool{},
+		feed:    map[string][]string{},
+		refused: map[string]*refusal{},
+		kick:    make(chan struct{}, 1),
+		q:       newTickQueue(cfg.QueueSize),
+		out:     make(chan Tick, cfg.Buffer),
 	}
 }
 
@@ -116,6 +137,10 @@ func (w *WSStream) Acquire(symbol string) error {
 		return fmt.Errorf("%w (%d symbols)", ErrCapacity, w.cfg.MaxSymbols)
 	}
 	w.refs[symbol] = n + 1
+	if n == 0 {
+		k := feedKey(symbol, "")
+		w.feed[k] = append(w.feed[k], symbol)
+	}
 	w.mu.Unlock()
 	if n == 0 {
 		w.signal()
@@ -133,6 +158,12 @@ func (w *WSStream) Release(symbol string) {
 	}
 	if n <= 1 {
 		delete(w.refs, symbol)
+		delete(w.refused, symbol)
+		k := feedKey(symbol, "")
+		w.feed[k] = slices.DeleteFunc(slices.Clone(w.feed[k]), func(s string) bool { return s == symbol })
+		if len(w.feed[k]) == 0 {
+			delete(w.feed, k)
+		}
 	} else {
 		w.refs[symbol] = n - 1
 	}
@@ -148,7 +179,7 @@ func (w *WSStream) Ticks() <-chan Tick { return w.out }
 // Stats returns counters for logs and health checks.
 func (w *WSStream) Stats() StreamStats {
 	w.mu.Lock()
-	st := StreamStats{Symbols: len(w.refs), Subscribed: len(w.sent)}
+	st := StreamStats{Symbols: len(w.refs), Subscribed: len(w.sent), Refused: len(w.refused)}
 	w.mu.Unlock()
 	st.Connected = w.connected.Load()
 	st.Reconnects = w.reconnects.Load()
@@ -157,6 +188,26 @@ func (w *WSStream) Stats() StreamStats {
 		st.LastMessage = time.Unix(0, ns).UTC()
 	}
 	return st
+}
+
+// feedKey normalizes a symbol, or the feed's symbol and exchange, for lookups in WSStream.feed.
+func feedKey(symbol, exchange string) string {
+	if exchange != "" {
+		symbol += ":" + exchange
+	}
+	return strings.ToUpper(symbol)
+}
+
+// wantedLocked returns the wanted spellings of what the feed calls symbol on exchange.
+func (w *WSStream) wantedLocked(symbol, exchange string) []string {
+	plain := w.feed[feedKey(symbol, "")]
+	if exchange == "" {
+		return plain
+	}
+	if exact := w.feed[feedKey(symbol, exchange)]; len(exact) > 0 {
+		return append(slices.Clone(plain), exact...)
+	}
+	return plain
 }
 
 func (w *WSStream) signal() {
@@ -224,6 +275,7 @@ func (w *WSStream) session(ctx context.Context) error {
 	w.connected.Store(true)
 	w.mu.Lock()
 	clear(w.sent)
+	clear(w.refused)
 	w.mu.Unlock()
 
 	sctx, scancel := context.WithCancel(ctx)
@@ -261,6 +313,9 @@ func (w *WSStream) session(ctx context.Context) error {
 			if err != nil {
 				return fmt.Errorf("ping: %w", err)
 			}
+			if err := w.sync(sctx, conn); err != nil { // refused symbols that are due again
+				return err
+			}
 			hb = w.cfg.Clock.After(w.cfg.Heartbeat)
 		}
 	}
@@ -280,12 +335,13 @@ func (w *WSStream) write(ctx context.Context, conn *websocket.Conn, msg any) err
 }
 
 // sync sends unsubscribe/subscribe messages for the difference between the desired set and
-// what this connection has been sent, in batches.
+// what this connection has been sent, in batches. A refused symbol is left out until its retry.
 func (w *WSStream) sync(ctx context.Context, conn *websocket.Conn) error {
+	now := w.cfg.Clock.Now()
 	w.mu.Lock()
 	var add, del []string
 	for s := range w.refs {
-		if !w.sent[s] {
+		if r := w.refused[s]; !w.sent[s] && (r == nil || !now.Before(r.next)) {
 			add = append(add, s)
 		}
 	}
@@ -308,14 +364,14 @@ func (w *WSStream) sync(ctx context.Context, conn *websocket.Conn) error {
 		w.mu.Unlock()
 	}
 	for _, b := range batches(add, w.cfg.BatchSize) {
-		if err := w.write(ctx, conn, subMsg("subscribe", b)); err != nil {
-			return err
-		}
 		w.mu.Lock()
-		for _, s := range b {
+		for _, s := range b { // before the write: the refusal may arrive right after it
 			w.sent[s] = true
 		}
 		w.mu.Unlock()
+		if err := w.write(ctx, conn, subMsg("subscribe", b)); err != nil {
+			return err
+		}
 	}
 	if len(add)+len(del) > 0 {
 		w.log.Info("websocket subscriptions synced", "subscribed", len(add), "unsubscribed", len(del))
@@ -342,10 +398,12 @@ func batches(xs []string, n int) [][]string {
 type wsEvent struct {
 	Event     string            `json:"event"`
 	Symbol    string            `json:"symbol"`
+	Exchange  string            `json:"exchange"`
 	Price     json.RawMessage   `json:"price"`
 	Timestamp json.RawMessage   `json:"timestamp"`
 	Status    string            `json:"status"`
 	Message   string            `json:"message"`
+	Success   []json.RawMessage `json:"success"`
 	Fails     []json.RawMessage `json:"fails"`
 }
 
@@ -379,37 +437,82 @@ func (w *WSStream) handle(data []byte) {
 			return
 		}
 		w.mu.Lock()
-		wanted := w.refs[t.Symbol] > 0
-		w.mu.Unlock()
-		if !wanted {
-			return
+		wanted := w.wantedLocked(ev.Symbol, ev.Exchange)
+		if len(w.refused) > 0 {
+			w.acceptLocked(wanted)
 		}
-		if w.q.Push(t) {
-			if n := w.q.dropped(); n == 1 || n%10000 == 0 {
-				w.log.Warn("tick backlog full: conflating ticks per symbol", "dropped_total", n)
+		w.mu.Unlock()
+		for _, s := range wanted {
+			t.Symbol = s
+			if w.q.Push(t) {
+				if n := w.q.dropped(); n == 1 || n%10000 == 0 {
+					w.log.Warn("tick backlog full: conflating ticks per symbol", "dropped_total", n)
+				}
 			}
 		}
 	case "subscribe-status":
-		for _, f := range ev.Fails {
-			w.log.Warn("websocket: subscription failed", "symbol", failSymbol(f), "status", ev.Status)
-		}
+		w.subscribeStatus(ev)
 	default:
 		w.log.Debug("websocket event", "event", ev.Event, "status", ev.Status, "message", ev.Message)
 	}
 }
 
-func failSymbol(raw json.RawMessage) string {
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return s
+// subscribeStatus records which symbols the server took and schedules a retry for the others: a
+// refusal can be temporary (the plan's symbol limit, a new listing).
+func (w *WSStream) subscribeStatus(ev wsEvent) {
+	now := w.cfg.Clock.Now()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, raw := range ev.Success {
+		w.acceptLocked(w.wantedLocked(statusSymbol(raw)))
+	}
+	for _, raw := range ev.Fails {
+		symbol, exchange := statusSymbol(raw)
+		wanted := w.feed[feedKey(symbol, exchange)]
+		if len(wanted) == 0 {
+			wanted = w.feed[feedKey(symbol, "")]
+		}
+		if len(wanted) == 0 {
+			w.log.Debug("websocket: subscription refused, no longer wanted", "symbol", symbol, "exchange", exchange)
+		}
+		for _, s := range wanted {
+			r := w.refused[s]
+			if r == nil {
+				r = &refusal{}
+				w.refused[s] = r
+			}
+			wait := min(w.cfg.RetryMin<<min(r.tries, 10), w.cfg.RetryMax)
+			r.tries++
+			r.next = now.Add(wait)
+			delete(w.sent, s)
+			w.log.Warn("websocket: subscription refused; its rules get no ticks", "symbol", s, "status", ev.Status, "tries", r.tries, "retry_in", wait)
+		}
+	}
+}
+
+// acceptLocked marks symbols as subscribed. A tick counts too: the server also "refuses" a symbol
+// that this connection already has.
+func (w *WSStream) acceptLocked(symbols []string) {
+	for _, s := range symbols {
+		if w.refused[s] != nil {
+			delete(w.refused, s)
+			w.sent[s] = true
+			w.log.Info("websocket: refused symbol is streaming now", "symbol", s)
+		}
+	}
+}
+
+// statusSymbol reads an entry of a subscribe-status list: {"symbol", "exchange", ...} or a string.
+func statusSymbol(raw json.RawMessage) (symbol, exchange string) {
+	if json.Unmarshal(raw, &symbol) == nil {
+		return symbol, ""
 	}
 	var o struct {
-		Symbol string `json:"symbol"`
+		Symbol   string `json:"symbol"`
+		Exchange string `json:"exchange"`
 	}
-	if json.Unmarshal(raw, &o) == nil && o.Symbol != "" {
-		return o.Symbol
-	}
-	return string(raw)
+	_ = json.Unmarshal(raw, &o)
+	return o.Symbol, o.Exchange
 }
 
 func rawNumber(raw json.RawMessage) string {

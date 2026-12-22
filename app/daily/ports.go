@@ -1,7 +1,8 @@
-// Package daily evaluates live daily rules on a schedule (ruling L3): once per market,
-// after that market's daily candle has closed, it refreshes data through the credit-
-// scheduled client (Background lane) and evaluates every daily rule in one cross-sectional
-// pass with (prev, cur) = the last two closed bars, using the backtest helpers (D13).
+// Package daily evaluates live daily rules (ruling L3): once per market, after that market's
+// daily candle has closed, it refreshes data through the credit-scheduled client (Background
+// lane) and evaluates every daily rule in one cross-sectional pass with (prev, cur) = the last
+// two closed bars, using the backtest helpers (D13). A new rule is evaluated right after its
+// creation on the newest closed bar (Warmup lane), then by the passes.
 // Firings and was_true changes are committed in one transaction (D3, L4).
 package daily
 

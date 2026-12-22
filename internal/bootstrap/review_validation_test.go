@@ -100,7 +100,15 @@ func TestReviewValidationMatrix(t *testing.T) {
 		{"api indicator 1day", body(`["AAPL"]`, cmp(`{"indicator": {"name": "adx", "interval": "1day", "time_period": 14}}`, "gt", `{"value": 25}`)), 201},
 		{"field vs field", body(`["AAPL"]`, cmp(`{"field": "earnings.earnings.0.eps_actual"}`, "gt", `{"field": "earnings.earnings.0.eps_estimate"}`)), 201},
 		{"income statement index 1", body(`["AAPL"]`, cmp(`{"field": "income_statement.income_statement.1.sales"}`, "gt", `{"value": 0}`)), 201},
-		{"lowercase symbol", body(`["btc/usd"]`, ok), 400},                                     // current behaviour; debatable (review)
+		{"lowercase symbol", body(`["btc/usd"]`, ok), 201},
+		{"mixed-case symbol", body(`["SUPERf/USD"]`, ok), 201},
+		{"sma 1day period 500", body(`["AAPL"]`, cmp(p, "crosses_above", `{"indicator": {"name": "sma", "interval": "1day", "time_period": 500}}`)), 201},
+		{"sma 1min period 500", body(`["AAPL"]`, cmp(p, "crosses_above", `{"indicator": {"name": "sma", "interval": "1min", "time_period": 500}}`)), 400},
+		{"bbands 1day ma_type", body(`["AAPL"]`, cmp(p, "gt", `{"indicator": {"name": "bbands", "interval": "1day", "ma_type": "ema"}}`)), 201},
+		{"api indicator without output", body(`["AAPL"]`, cmp(`{"indicator": {"name": "stoch", "interval": "1day"}}`, "gt", `{"value": 80}`)), 201},
+		{"api indicator bad output", body(`["AAPL"]`, cmp(`{"indicator": {"name": "stoch", "interval": "1day", "output": "bogus"}}`, "gt", `{"value": 80}`)), 400},
+		{"unknown indicator 1day", body(`["AAPL"]`, cmp(`{"indicator": {"name": "foo", "interval": "1day"}}`, "gt", `{"value": 80}`)), 400},
+		{"tax_info field", body(`["AAPL"]`, cmp(`{"field": "tax_info.data.tax_indicator"}`, "gt", `{"value": 0}`)), 201},
 		{"two constants", body(`["EUR/USD"]`, cmp(`{"value": 1}`, "lt", `{"value": 2}`)), 400}, // current behaviour; debatable (review)
 	}
 	for _, c := range cases {

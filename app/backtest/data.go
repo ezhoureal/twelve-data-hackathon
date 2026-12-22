@@ -78,8 +78,9 @@ func rejected(err error) bool {
 
 // Load fetches and evaluates one symbol's daily data: Depth daily candles (only closed
 // ones are kept), local indicators, API indicators (L11) and endpoint documents.
-// Every fetch goes through the credit-scheduled client on lane p.
-func Load(ctx context.Context, c marketdata.Client, p marketdata.Priority, symbol string, need Need, now time.Time) *SymbolData {
+// Every fetch goes through the credit-scheduled client on lane p. docSlots, if not nil, bounds the
+// endpoint calls in flight across symbols.
+func Load(ctx context.Context, c marketdata.Client, p marketdata.Priority, symbol string, need Need, now time.Time, docSlots chan struct{}) *SymbolData {
 	sd := &SymbolData{Symbol: symbol}
 	cs, err := c.TimeSeries(ctx, p, symbol, marketdata.Day1, indicator.Depth)
 	if err != nil {
@@ -92,7 +93,7 @@ func Load(ctx context.Context, c marketdata.Client, p marketdata.Priority, symbo
 		if s.Local() {
 			continue
 		}
-		pts, err := c.Indicator(ctx, p, symbol, s.Name, s.Interval, s.Params, indicator.Depth)
+		pts, err := c.Indicator(ctx, p, symbol, s.Name, s.Interval, s.Query(), indicator.Depth)
 		if err != nil {
 			sd.Partial = append(sd.Partial, &DataError{Symbol: symbol, What: "indicator " + s.Key(), Rejected: rejected(err), Err: err})
 			continue
@@ -103,7 +104,13 @@ func Load(ctx context.Context, c marketdata.Client, p marketdata.Priority, symbo
 	}
 	docs := docFields{}
 	for _, ep := range need.Endpoints {
+		if docSlots != nil {
+			docSlots <- struct{}{}
+		}
 		raw, err := c.Endpoint(ctx, p, ep, symbol)
+		if docSlots != nil {
+			<-docSlots
+		}
 		switch {
 		case errors.Is(err, marketdata.ErrNoData):
 			docs[ep] = doc{ready: true} // no document: every path is missing (False)
@@ -124,17 +131,16 @@ func Load(ctx context.Context, c marketdata.Client, p marketdata.Priority, symbo
 	return sd
 }
 
-// LoadAll runs Load for every symbol with at most parallel fetches in flight.
+// LoadAll runs Load for every symbol at once, so that the client can fetch their candles and
+// indicators in shared requests. Endpoints take one symbol per call: at most parallel are in flight.
 func LoadAll(ctx context.Context, c marketdata.Client, p marketdata.Priority, needs map[string]Need, now time.Time, parallel int) map[string]*SymbolData {
 	out := make(map[string]*SymbolData, len(needs))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, max(1, parallel))
+	slots := make(chan struct{}, max(1, parallel))
 	for sym, need := range needs {
 		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			sd := Load(ctx, c, p, sym, need, now)
+			sd := Load(ctx, c, p, sym, need, now, slots)
 			mu.Lock()
 			out[sym] = sd
 			mu.Unlock()

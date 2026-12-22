@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +49,7 @@ type Service struct {
 
 	sched   *scheduler
 	flights *flights
+	batches *batcher
 
 	mu          sync.RWMutex
 	daily       map[string]*dailyEntry // symbol
@@ -99,6 +99,7 @@ func NewService(cfg Config) *Service {
 	}
 	s.sched = newScheduler(s.clock, limit)
 	s.flights = newFlights(s.sched)
+	s.batches = newBatcher(s)
 	return s
 }
 
@@ -124,7 +125,7 @@ func (s *Service) TimeSeries(ctx context.Context, p Priority, symbol string, iv 
 	}
 	key := "ts|" + symbol + "|" + string(iv) + "|" + strconv.Itoa(outputsize)
 	v, err := s.flights.do(ctx, p, key, func(f *flight) (any, error) {
-		body, err := s.call(f, "/time_series", seriesQuery(symbol, iv, outputsize))
+		body, err := s.batches.call(f, "/time_series", seriesQuery(symbol, iv, outputsize))
 		if err != nil {
 			return nil, err
 		}
@@ -163,7 +164,7 @@ func (s *Service) dailySeries(ctx context.Context, p Priority, symbol string) ([
 		return e.candles, nil
 	}
 	v, err := s.flights.do(ctx, p, "ts|"+symbol+"|1day|"+strconv.Itoa(DailyDepth), func(f *flight) (any, error) {
-		body, err := s.call(f, "/time_series", seriesQuery(symbol, Day1, DailyDepth))
+		body, err := s.batches.call(f, "/time_series", seriesQuery(symbol, Day1, DailyDepth))
 		if err != nil {
 			return nil, err
 		}
@@ -233,7 +234,7 @@ func (s *Service) fetchDoc(f *flight, endpoint, symbol string) (*docEntry, error
 
 // Indicator implements Client (ruling L11). Daily results are cached per trading day and
 // persisted; intraday results are cached until the current bar ends.
-func (s *Service) Indicator(ctx context.Context, p Priority, symbol, name string, iv Interval, params map[string]float64, outputsize int) ([]IndicatorPoint, error) {
+func (s *Service) Indicator(ctx context.Context, p Priority, symbol, name string, iv Interval, params map[string]string, outputsize int) ([]IndicatorPoint, error) {
 	if outputsize < 1 || outputsize > 5000 {
 		return nil, fmt.Errorf("outputsize %d: must be 1..5000", outputsize)
 	}
@@ -254,7 +255,7 @@ func (s *Service) Indicator(ctx context.Context, p Priority, symbol, name string
 			if iv != Day1 {
 				q.Set("timezone", "UTC")
 			}
-			body, err := s.call(f, "/"+url.PathEscape(name), q)
+			body, err := s.batches.call(f, "/"+url.PathEscape(name), q)
 			if err != nil {
 				return nil, err
 			}
@@ -285,15 +286,10 @@ func (s *Service) Indicator(ctx context.Context, p Priority, symbol, name string
 }
 
 // indicatorParams is the canonical query of an indicator call minus the symbol.
-func indicatorParams(iv Interval, params map[string]float64, outputsize int) url.Values {
+func indicatorParams(iv Interval, params map[string]string, outputsize int) url.Values {
 	q := url.Values{}
-	keys := make([]string, 0, len(params))
-	for k := range params {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		q.Set(k, strconv.FormatFloat(params[k], 'f', -1, 64))
+	for k, v := range params {
+		q.Set(k, v)
 	}
 	q.Set("interval", string(iv))
 	q.Set("outputsize", strconv.Itoa(outputsize))

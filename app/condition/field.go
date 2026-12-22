@@ -14,7 +14,9 @@ var FieldEndpoints = map[string]bool{
 	"revenue_estimate": true, "eps_trend": true, "eps_revisions": true, "growth_estimates": true,
 	"analyst_ratings/light": true, "analyst_ratings/us_equities": true, "key_executives": true,
 	"institutional_holders": true, "fund_holders": true, "insider_transactions": true,
-	"market_cap": true,
+	"market_cap": true, "tax_info": true, "direct_holders": true, "eod": true,
+	"income_statement/consolidated": true, "balance_sheet/consolidated": true,
+	"cash_flow/consolidated": true, "edgar_filings/archive": true, "dividends_calendar": true,
 }
 
 type fieldOperand string

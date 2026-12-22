@@ -1,9 +1,11 @@
 package condition
 
 import (
+	"maps"
 	"math"
-	"regexp"
+	"slices"
 	"sort"
+	"strings"
 
 	"hackathon-backend/app/indicator"
 	"hackathon-backend/app/marketdata"
@@ -14,8 +16,6 @@ type indicatorOperand struct {
 	key  string
 }
 
-var identRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
-
 func parseIndicator(arg any, path string, d *depsBuilder) (Operand, error) {
 	m, ok := arg.(map[string]any)
 	if !ok {
@@ -25,6 +25,7 @@ func parseIndicator(arg any, path string, d *depsBuilder) (Operand, error) {
 	if !ok || name == "" {
 		return nil, invalid(path+".name", `missing; give an indicator name, e.g. "rsi"`)
 	}
+	name = strings.ToLower(name)
 	ivRaw, present := m["interval"]
 	ivStr, _ := ivRaw.(string)
 	iv := marketdata.Interval(ivStr)
@@ -45,10 +46,12 @@ func parseIndicator(arg any, path string, d *depsBuilder) (Operand, error) {
 
 	var spec indicator.Spec
 	var err error
-	if def, ok := indicator.Lookup(name); ok {
+	if iv == marketdata.Day1 {
+		spec, err = dailySpec(name, m, out, path)
+	} else if def, ok := indicator.Lookup(name); ok {
 		spec, err = localSpec(def, m, iv, out, path)
 	} else {
-		spec, err = remoteSpec(name, m, iv, out, path)
+		err = invalid(path+".name", "indicator %q is not available on %s; stream intervals support %s (any Twelve Data indicator is accepted on 1day)", name, iv, list(indicator.Names()))
 	}
 	if err != nil {
 		return nil, err
@@ -67,7 +70,7 @@ func localSpec(def indicator.Def, m map[string]any, iv marketdata.Interval, out,
 		}
 		v := m[k]
 		if want, ok := def.Fixed[k]; ok {
-			if s, _ := v.(string); s != want {
+			if s, _ := v.(string); !strings.EqualFold(s, want) {
 				return indicator.Spec{}, invalid(path+"."+k, "only %q is supported for %s, got %s", want, def.Name, quote(v))
 			}
 			continue
@@ -86,11 +89,7 @@ func localSpec(def indicator.Def, m map[string]any, iv marketdata.Interval, out,
 		}
 		params[k] = x
 	}
-	for _, p := range def.Params {
-		if _, ok := params[p.Name]; !ok {
-			params[p.Name] = p.Default
-		}
-	}
+	params = withDefaults(def, params)
 	if def.Check != nil {
 		if err := def.Check(params); err != nil {
 			return indicator.Spec{}, invalid(path, "%s", err.Error())
@@ -115,30 +114,68 @@ func localSpec(def indicator.Def, m map[string]any, iv marketdata.Interval, out,
 	return indicator.Spec{Name: def.Name, Interval: iv, Params: params, Output: out}, nil
 }
 
-// remoteSpec accepts any syntactically valid Twelve Data indicator on 1day (ruling L11).
-// Parameters are passed through; the API decides whether they are valid.
-func remoteSpec(name string, m map[string]any, iv marketdata.Interval, out, path string) (indicator.Spec, error) {
-	if iv != marketdata.Day1 {
-		return indicator.Spec{}, invalid(path+".name", "indicator %q is not available on %s; stream intervals support %s (any Twelve Data indicator is accepted on 1day)", name, iv, list(indicator.Names()))
+// dailySpec parses an indicator on 1day: any Twelve Data indicator with its own parameters. The
+// local six are computed here when the calculator supports the settings, everything else is
+// fetched from the indicator's endpoint (ruling L11).
+func dailySpec(name string, m map[string]any, out, path string) (indicator.Spec, error) {
+	api, ok := indicator.LookupAPI(name)
+	if !ok {
+		return indicator.Spec{}, invalid(path+".name", "unknown indicator %q; supported on 1day: %s", name, list(indicator.APINames()))
 	}
-	if !identRe.MatchString(name) {
-		return indicator.Spec{}, invalid(path+".name", "%q is not a valid indicator name; use the Twelve Data endpoint name in lower case, e.g. \"stoch\", \"adx\", \"willr\"", name)
-	}
-	params := map[string]float64{}
+	spec := indicator.Spec{Name: name, Interval: marketdata.Day1, Params: map[string]float64{}, Text: map[string]string{}}
+	def, isLocal := indicator.Lookup(name)
 	for _, k := range sortedKeys(m) {
 		if k == "name" || k == "interval" || k == "output" {
 			continue
 		}
-		if !identRe.MatchString(k) {
-			return indicator.Spec{}, invalid(path+"."+k, "not a valid parameter name; use Twelve Data's parameter names, e.g. time_period")
-		}
-		x, ok := number(m[k])
+		p, ok := api.Params[k]
 		if !ok {
-			return indicator.Spec{}, invalid(path+"."+k, "only numeric parameters can be passed to Twelve Data indicators; remove it to use the API default")
+			allowed := "it takes no parameters"
+			if len(api.Params) > 0 {
+				allowed = "allowed: " + list(api.ParamNames())
+			}
+			return indicator.Spec{}, invalid(path+"."+k, "unknown parameter for %s; %s", name, allowed)
 		}
-		params[k] = x
+		x, text, err := p.Parse(m[k])
+		switch {
+		case err != nil:
+			return indicator.Spec{}, invalid(path+"."+k, "%s", err.Error())
+		case text == "":
+			spec.Params[k] = x
+		case !isLocal || !strings.EqualFold(def.Fixed[k], text): // the calculator's own setting is no parameter
+			spec.Text[k] = text
+		}
 	}
-	return indicator.Spec{Name: name, Interval: iv, Params: params, Output: out}, nil
+	if isLocal && spec.Local() {
+		return localSpec(def, m, marketdata.Day1, out, path)
+	}
+	if isLocal && def.Check != nil {
+		if err := def.Check(withDefaults(def, spec.Params)); err != nil {
+			return indicator.Spec{}, invalid(path, "%s", err.Error())
+		}
+	}
+	switch {
+	case len(api.Outputs) == 1 && out != "" && out != api.Outputs[0] && out != name:
+		return indicator.Spec{}, invalid(path+".output", "%s has a single output, %s; remove \"output\"", name, api.Outputs[0])
+	case len(api.Outputs) == 1:
+		out = ""
+	case out == "":
+		out = api.Outputs[0] // the first line of the response (task)
+	case !slices.Contains(api.Outputs, out):
+		return indicator.Spec{}, invalid(path+".output", "%s has outputs %s; got %q", name, list(api.Outputs), out)
+	}
+	spec.Output = out
+	return spec, nil
+}
+
+func withDefaults(def indicator.Def, given map[string]float64) map[string]float64 {
+	out := maps.Clone(given)
+	for _, p := range def.Params {
+		if _, ok := out[p.Name]; !ok {
+			out[p.Name] = p.Default
+		}
+	}
+	return out
 }
 
 func (o indicatorOperand) Value(s *Snapshot, _ FieldSource, _ string) Val {

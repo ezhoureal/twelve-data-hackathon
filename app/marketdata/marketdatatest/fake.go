@@ -69,7 +69,7 @@ func (c *Client) Endpoint(_ context.Context, _ marketdata.Priority, endpoint, sy
 }
 
 // Indicator implements marketdata.Client.
-func (c *Client) Indicator(_ context.Context, _ marketdata.Priority, symbol, name string, iv marketdata.Interval, _ map[string]float64, outputsize int) ([]marketdata.IndicatorPoint, error) {
+func (c *Client) Indicator(_ context.Context, _ marketdata.Priority, symbol, name string, iv marketdata.Interval, _ map[string]string, outputsize int) ([]marketdata.IndicatorPoint, error) {
 	if err := c.count("indicator:" + name); err != nil {
 		return nil, err
 	}

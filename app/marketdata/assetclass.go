@@ -43,7 +43,7 @@ var fiat = map[string]bool{
 // codes (or spot metals) is forex; any other pair is crypto. It is the single source of truth for
 // daily-bar closing (DailyBarClosed) and the daily refresh schedule (LastDailyClose/NextDailyClose).
 func AssetClassOf(symbol string) AssetClass {
-	base, quote, ok := strings.Cut(symbol, "/")
+	base, quote, ok := strings.Cut(strings.ToUpper(symbol), "/")
 	if !ok {
 		return Stock
 	}

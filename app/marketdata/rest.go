@@ -79,6 +79,11 @@ const maxBody = 32 << 20
 // syncs credit headers, waits for the next minute on 429, and retries 5xx/network errors twice.
 // The API key travels in the Authorization header, never in the URL (url.Error prints URLs).
 func (s *Service) call(f *flight, path string, q url.Values) ([]byte, error) {
+	return s.send(f, path, func() url.Values { return q })
+}
+
+// send is call with a query that is built once the credit is granted.
+func (s *Service) send(f *flight, path string, query func() url.Values) ([]byte, error) {
 	retries := 0
 	front := false
 	for {
@@ -86,6 +91,7 @@ func (s *Service) call(f *flight, path string, q url.Values) ([]byte, error) {
 			return nil, err
 		}
 		front = false
+		q := query()
 		body, status, hdr, err := s.get(f.ctx, path, q)
 		s.flights.finished(f)
 		if hdr != nil {
@@ -99,13 +105,13 @@ func (s *Service) call(f *flight, path string, q url.Values) ([]byte, error) {
 		case err == nil && apiErr == nil:
 			return body, nil
 		case apiErr != nil && apiErr.Code == http.StatusTooManyRequests:
-			s.log.Warn("twelve data 429: waiting for the next minute", "path", path, "symbol", q.Get("symbol"))
+			s.log.Warn("twelve data 429: waiting for the next minute", "path", path, "symbol", logSymbols(q))
 			s.sched.rateLimited()
 			front = true
 			continue
 		case apiErr != nil && !apiErr.retryable():
 			if apiErr.Code == http.StatusUnauthorized || apiErr.Code == http.StatusForbidden {
-				s.log.Error("twelve data refused the request", "path", path, "symbol", q.Get("symbol"), "code", apiErr.Code, "msg", apiErr.Message)
+				s.log.Error("twelve data refused the request", "path", path, "symbol", logSymbols(q), "code", apiErr.Code, "msg", apiErr.Message)
 			}
 			return nil, apiErr
 		}
@@ -116,13 +122,22 @@ func (s *Service) call(f *flight, path string, q url.Values) ([]byte, error) {
 			return nil, err
 		}
 		retries++
-		s.log.Warn("twelve data call failed, retrying", "path", path, "symbol", q.Get("symbol"), "attempt", retries, "err", err)
+		s.log.Warn("twelve data call failed, retrying", "path", path, "symbol", logSymbols(q), "attempt", retries, "err", err)
 		select {
 		case <-s.clock.After(time.Duration(2*retries-1) * time.Second): // 1s, 3s
 		case <-f.ctx.Done():
 			return nil, f.ctx.Err()
 		}
 	}
+}
+
+// logSymbols shortens the symbol list of a batch for logs.
+func logSymbols(q url.Values) string {
+	first, rest, more := strings.Cut(q.Get("symbol"), ",")
+	if !more {
+		return first
+	}
+	return fmt.Sprintf("%s and %d more", first, strings.Count(rest, ",")+1)
 }
 
 func (s *Service) get(fctx context.Context, path string, q url.Values) ([]byte, int, http.Header, error) {

@@ -214,3 +214,57 @@ func TestParseUnix(t *testing.T) {
 		}
 	}
 }
+
+// Frames as captured from the live feed: a refusal names symbol and exchange separately.
+func TestStreamRetriesRefusedSymbols(t *testing.T) {
+	srv, url := newFakeWS(t)
+	w := NewStream(StreamConfig{
+		APIKey: testKey, URL: url, Heartbeat: 10 * time.Millisecond, Coalesce: 10 * time.Millisecond,
+		RetryMin: 60 * time.Millisecond, Logger: slog.New(slog.DiscardHandler),
+	})
+	for _, s := range []string{"VOD:XLON", "AAPL", "Eur/Usd"} {
+		_ = w.Acquire(s)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go w.Run(ctx)
+	if a, s := srv.next(t); a != "subscribe" || s != "AAPL,Eur/Usd,VOD:XLON" {
+		t.Fatalf("got %s %s", a, s)
+	}
+	refuse := func() {
+		srv.send(t, `{"event":"subscribe-status","status":"warning","success":[{"symbol":"EUR/USD","exchange":"PHYSICAL CURRENCY"}],"fails":[{"symbol":"VOD","exchange":"XLON"}]}`)
+	}
+	refuse()
+	eventually(t, "refusal recorded", func() bool { return w.Stats().Refused == 1 && w.Stats().Subscribed == 2 })
+	for range 2 { // only the refused symbol is sent again, and again after another refusal
+		if a, s := srv.next(t); a != "subscribe" || s != "VOD:XLON" {
+			t.Fatalf("retry: %s %s", a, s)
+		}
+		refuse()
+	}
+	// A tick proves the subscription, whatever the status said, and carries the rule's spelling.
+	srv.send(t, `{"event":"price","symbol":"VOD","exchange":"XLON","timestamp":1765551600,"price":71.5}`)
+	srv.send(t, `{"event":"price","symbol":"EUR/USD","timestamp":1765551600,"price":1.08}`)
+	if a, b := <-w.Ticks(), <-w.Ticks(); a.Symbol != "VOD:XLON" || a.Price != 71.5 || b.Symbol != "Eur/Usd" {
+		t.Fatalf("ticks %+v %+v", a, b)
+	}
+	if st := w.Stats(); st.Refused != 0 || st.Subscribed != 3 {
+		t.Fatalf("stats %+v", st)
+	}
+	srv.quiet(t, 200*time.Millisecond)
+}
+
+func TestStreamRefusalOfReleasedSymbol(t *testing.T) {
+	w := NewStream(StreamConfig{Logger: slog.New(slog.DiscardHandler)})
+	_ = w.Acquire("NOSUCH")
+	fail := []byte(`{"event":"subscribe-status","status":"error","success":null,"fails":[{"symbol":"NOSUCH"}]}`)
+	w.handle(fail)
+	if w.Stats().Refused != 1 {
+		t.Fatal("refusal not recorded")
+	}
+	w.Release("NOSUCH")
+	w.handle(fail)
+	if st := w.Stats(); st.Refused != 0 || len(w.feed) != 0 {
+		t.Fatalf("a released symbol is still tracked: %+v feed %v", st, w.feed)
+	}
+}

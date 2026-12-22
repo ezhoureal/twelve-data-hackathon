@@ -422,7 +422,7 @@ func TestIndicatorDaily(t *testing.T) {
 	st := &memStore{}
 	s := newTestService(t, srv, newFakeClock(time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)), st)
 	ctx := context.Background()
-	pts, err := s.Indicator(ctx, Interactive, "AAPL", "willr", Day1, map[string]float64{"time_period": 14}, 500)
+	pts, err := s.Indicator(ctx, Interactive, "AAPL", "willr", Day1, map[string]string{"time_period": "14"}, 500)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +432,7 @@ func TestIndicatorDaily(t *testing.T) {
 	if len(pts) != 2 || pts[1].Values["willr"] != -20.5 || len(pts[1].Values) != 1 || pts[0].Start.Format(time.DateOnly) != "2026-12-10" {
 		t.Fatalf("bad points: %+v", pts)
 	}
-	if _, err := s.Indicator(ctx, Interactive, "AAPL", "willr", Day1, map[string]float64{"time_period": 14}, 500); err != nil || td.hit("/willr") != 1 {
+	if _, err := s.Indicator(ctx, Interactive, "AAPL", "willr", Day1, map[string]string{"time_period": "14"}, 500); err != nil || td.hit("/willr") != 1 {
 		t.Fatalf("daily indicator must be cached: %v", err)
 	}
 	if len(st.entries) != 1 || st.entries[0].Endpoint != "ind:willr" {

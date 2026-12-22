@@ -2,6 +2,7 @@ package indicator
 
 import (
 	"fmt"
+	"math"
 	"sort"
 )
 
@@ -53,6 +54,16 @@ func (d Def) ParamNames() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// supports reports whether every given parameter is one the calculator takes, within its range.
+func (d Def) supports(params map[string]float64) bool {
+	for k, x := range params {
+		if p, ok := d.Param(k); !ok || x < p.Min || x > p.Max || (p.Int && x != math.Trunc(x)) {
+			return false
+		}
+	}
+	return true
 }
 
 func (d Def) outputIndex(o string) int {

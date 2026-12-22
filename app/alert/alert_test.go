@@ -106,6 +106,31 @@ func TestListAlerts(t *testing.T) {
 	}
 }
 
+// Without limit the list is complete, however long: a cut-off list looks like lost alerts.
+func TestListIsNeverCutOff(t *testing.T) {
+	s, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "alerts.db"), store.WriterOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const n = 1_200
+	op := store.WriteOp{Alerts: make([]store.Alert, n)}
+	for i := range op.Alerts {
+		op.Alerts[i] = store.Alert{RuleID: "r1", UserID: "u1", Symbol: "EVAL:A", TriggeredAt: base}
+	}
+	if err := s.Writer.SubmitWait(context.Background(), op); err != nil {
+		t.Fatal(err)
+	}
+	r := httpx.NewRouter(slog.New(slog.DiscardHandler))
+	NewController(NewService(NewRepository(s)), slog.New(slog.DiscardHandler)).Register(r)
+	if _, resp := get(t, r, "/users/u1/alerts"); len(resp.Alerts) != n {
+		t.Fatalf("got %d alerts, want %d", len(resp.Alerts), n)
+	}
+	if _, resp := get(t, r, "/users/u1/alerts?limit=20000"); len(resp.Alerts) != n {
+		t.Fatalf("limit=20000 returned %d", len(resp.Alerts))
+	}
+}
+
 func TestAlertShape(t *testing.T) {
 	r := setup(t)
 	_, resp := get(t, r, "/users/u1/alerts?limit=1")
@@ -130,7 +155,7 @@ func TestAlertShape(t *testing.T) {
 
 func TestBadQuery(t *testing.T) {
 	r := setup(t)
-	for _, q := range []string{"?since=yesterday", "?limit=0", "?limit=x", "?limit=10001"} {
+	for _, q := range []string{"?since=yesterday", "?limit=0", "?limit=x", "?limit=-1"} {
 		code, resp := get(t, r, "/users/u1/alerts"+q)
 		if code != 400 || resp.Error == "" {
 			t.Errorf("%s = %d %q", q, code, resp.Error)

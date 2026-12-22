@@ -81,7 +81,7 @@ func TestReviewLiveIndicatorsMatchAPI(t *testing.T) {
 					}
 				}
 			}
-			pts, err := md.Indicator(ctx, marketdata.Interactive, j.sym, s.Name, j.iv, s.Params, 500)
+			pts, err := md.Indicator(ctx, marketdata.Interactive, j.sym, s.Name, j.iv, s.Query(), 500)
 			if err != nil {
 				t.Errorf("%s %s %s: %v", j.sym, j.iv, s.Name, err)
 				continue

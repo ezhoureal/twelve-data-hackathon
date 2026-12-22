@@ -13,6 +13,7 @@ type flight struct {
 	waiters int
 	t       *ticket // queued ticket, nil when none
 	sent    bool    // an HTTP request is in progress; it is never abandoned
+	batch   *flight // the shared request this call rides on, nil when none
 	done    chan struct{}
 	val     any
 	err     error
@@ -40,10 +41,7 @@ func (g *flights) do(ctx context.Context, p Priority, key string, fn func(f *fli
 	if ok {
 		f.waiters++
 		if p < f.prio {
-			f.prio = p
-			if f.t != nil {
-				g.sched.raise(f.t, p)
-			}
+			g.raiseLocked(f, p)
 		}
 	} else {
 		fctx, cancel := context.WithCancel(context.Background())
@@ -80,6 +78,27 @@ func (g *flights) do(ctx context.Context, p Priority, key string, fn func(f *fli
 		g.mu.Unlock()
 		return nil, ctx.Err()
 	}
+}
+
+// raiseLocked moves f, and the shared request it rides on, to a better lane.
+func (g *flights) raiseLocked(f *flight, p Priority) {
+	for ; f != nil; f = f.batch {
+		if p >= f.prio {
+			continue
+		}
+		f.prio = p
+		if f.t != nil {
+			g.sched.raise(f.t, p)
+		}
+	}
+}
+
+// ride ties f to the shared request that will answer it.
+func (g *flights) ride(f, batch *flight) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	f.batch = batch
+	g.raiseLocked(batch, f.prio)
 }
 
 // acquire queues the flight for one credit and waits for it.

@@ -125,16 +125,24 @@ func (c cacheStore) SaveCache(ctx context.Context, e marketdata.CacheEntry) erro
 	}}})
 }
 
-// ruleRouter implements rule.Engine by routing news rules to news.Worker and all other
-// rules to engine.Engine (ruling L5).
+// ruleRouter implements rule.Engine by routing news rules to news.Worker, daily rules to
+// daily.Worker and all other rules to engine.Engine (rulings L3, L5).
 type ruleRouter struct {
-	eng  *engine.Engine
-	news *news.Worker
+	eng   *engine.Engine
+	news  *news.Worker
+	daily *daily.Worker
 }
 
 func (rr ruleRouter) AddRule(ctx context.Context, r rule.Rule) error {
-	if r.Kind == "news" {
+	cond, deps, err := condition.Parse(r.Condition)
+	switch {
+	case err != nil:
+		return err
+	case deps.News():
 		return rr.news.AddRule(ctx, r)
+	case deps.Daily():
+		rr.daily.AddRule(daily.Rule{ID: r.ID, UserID: r.UserID, Symbols: r.Symbols, Cond: cond, Deps: deps})
+		return nil
 	}
 	return rr.eng.AddRule(ctx, r)
 }
@@ -143,5 +151,6 @@ func (rr ruleRouter) RemoveRule(ctx context.Context, ruleID string) error {
 	if err := rr.news.RemoveRule(ctx, ruleID); err != nil {
 		return err
 	}
+	rr.daily.RemoveRule(ruleID)
 	return rr.eng.RemoveRule(ctx, ruleID)
 }

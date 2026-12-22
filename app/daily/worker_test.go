@@ -89,7 +89,7 @@ func (l *lanes) Endpoint(ctx context.Context, p marketdata.Priority, e, s string
 	l.note(p)
 	return l.Client.Endpoint(ctx, p, e, s)
 }
-func (l *lanes) Indicator(ctx context.Context, p marketdata.Priority, s, n string, iv marketdata.Interval, ps map[string]float64, o int) ([]marketdata.IndicatorPoint, error) {
+func (l *lanes) Indicator(ctx context.Context, p marketdata.Priority, s, n string, iv marketdata.Interval, ps map[string]string, o int) ([]marketdata.IndicatorPoint, error) {
 	l.note(p)
 	return l.Client.Indicator(ctx, p, s, n, iv, ps, o)
 }
@@ -219,7 +219,7 @@ type failing struct{ *marketdatatest.Client }
 func (f *failing) Endpoint(context.Context, marketdata.Priority, string, string) (json.RawMessage, error) {
 	return nil, errors.New("timeout")
 }
-func (f *failing) Indicator(context.Context, marketdata.Priority, string, string, marketdata.Interval, map[string]float64, int) ([]marketdata.IndicatorPoint, error) {
+func (f *failing) Indicator(context.Context, marketdata.Priority, string, string, marketdata.Interval, map[string]string, int) ([]marketdata.IndicatorPoint, error) {
 	return nil, errors.New("timeout")
 }
 
