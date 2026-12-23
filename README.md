@@ -4,7 +4,6 @@ A Go alert engine for traders. Each user describes market events as rules, the e
 stream and daily data, and it notifies every user exactly once per event. One process serves the API, the
 trader UI and the `/eval/ticks` endpoint. The task statement is in [docs/task.md](docs/task.md).
 
-- **Public URL:** https://16-192-218-24.sslip.io/
 - **Machine-readable API:** `GET /openapi.json` (OpenAPI 3.1, rule schema included)
 - **UI:** `GET /` on the same host
 
